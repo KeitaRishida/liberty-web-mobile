@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Liberty Web Mobile | Device check</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#12161c;color:#f4f5f6}body{max-width:700px;margin:32px auto;padding:0 18px}h1{font-size:26px;margin-bottom:8px}p{color:#b4bcc8;line-height:1.5}button{font:inherit;padding:12px 18px;border-radius:8px;border:1px solid #64748b;background:#222c3a;color:white}table{width:100%;border-collapse:collapse;margin:20px 0}td{padding:10px 4px;border-bottom:1px solid #333e4b;overflow-wrap:anywhere}td:first-child{width:43%}.pass{color:#8de2a1}.fail{color:#ff9b9b}.warn{color:#ffd28b}#summary{font-weight:600}small{color:#b4bcc8}
+</style>
+<h1>Liberty Web Mobile</h1><p>Phase 1 • GTA IV browser compatibility</p>
+<p>This checks browser capabilities, not game performance. No game files are downloaded or uploaded; no multi-gigabyte memory stress test is performed.</p>
+<button id="run" disabled>Run device check</button> <button id="copy" disabled>Copy report</button>
+<p id="summary" role="status">Preparing browser isolation…</p><table id="rows"></table><small>Based on the requirements in the upstream GTA IV web port. A pass does not guarantee the game will run.</small>
+<script>
+const $=id=>document.getElementById(id), rows=$('rows'), summary=$('summary');
+let results=[],fail=0,warn=0;
+function add(name,status,detail){const r=rows.insertRow();r.insertCell().textContent=name;const d=r.insertCell();d.className=status;d.textContent=status.toUpperCase()+' — '+detail;results.push(status.toUpperCase()+' '+name+': '+detail);if(status==='fail')fail++;if(status==='warn')warn++;}
+function need(name,ok,detail){add(name,ok?'pass':'fail',detail)}
+function gib(n){return (n/1073741824).toFixed(2)+' GiB'}
+function valid(flags){try{return WebAssembly.validate(Uint8Array.from([0,97,115,109,1,0,0,0,5,4,1,flags,1,1]))}catch{return false}}
+async function prepare(){
+ if(!crossOriginIsolated&&isSecureContext&&'serviceWorker' in navigator){
+  try{
+   await navigator.serviceWorker.register('./mobile-coi.js');
+   await navigator.serviceWorker.ready;
+   if(!navigator.serviceWorker.controller)await new Promise(resolve=>{const done=()=>{clearTimeout(t);resolve()};const t=setTimeout(done,3000);navigator.serviceWorker.addEventListener('controllerchange',done,{once:true})});
+   if(navigator.serviceWorker.controller&&!new URL(location.href).searchParams.has('coi')){const u=new URL(location.href);u.searchParams.set('coi','1');location.replace(u);return}
+  }catch(e){console.warn('Isolation setup:',e)}
+ }
+ summary.textContent='Ready. Close other heavy tabs before testing.';$('run').disabled=false;
+}
+async function check(){
+ $('run').disabled=true;$('copy').disabled=true;rows.replaceChildren();results=[];fail=warn=0;summary.textContent='Testing…';
+ try{
+ need('Secure context',isSecureContext,String(isSecureContext));
+ need('Cross-origin isolation',crossOriginIsolated,String(crossOriginIsolated));
+ need('SharedArrayBuffer',typeof SharedArrayBuffer==='function',typeof SharedArrayBuffer);
+ need('WebAssembly memory64',valid(5),valid(5)?'supported':'unsupported');
+ need('Shared 32-bit Wasm memory',valid(3),valid(3)?'supported':'unsupported');
+ const shared64=valid(7);need('Shared memory64',shared64,shared64?'supported':'unsupported');
+ if(shared64&&crossOriginIsolated){
+  let memory=null,error='';
+  for(const opts of [{initial:1n,maximum:262144n,shared:true,address:'i64'},{initial:1n,maximum:262144n,shared:true,index:'i64'},{initial:1,maximum:262144,shared:true,address:'i64'},{initial:1,maximum:262144,shared:true,index:'i64'}]){
+   try{const m=new WebAssembly.Memory(opts);if(!(m.buffer instanceof SharedArrayBuffer))throw Error('not shared');try{m.grow(0n)}catch(e){if(typeof opts.initial==='number')throw Error('could not verify i64 memory API: '+e.message);else throw e}memory=m;break}catch(e){error=e.message}
+  }
+  need('16 GiB virtual memory limit',!!memory,memory?'reserved with only 64 KiB initial memory; actual growth not tested':error);memory=null;
+ }
+ let adapter=null;
+ try{adapter=await navigator.gpu?.requestAdapter({powerPreference:'high-performance'})}catch(e){console.warn(e)}
+ need('WebGPU adapter',!!adapter,adapter?'available':'not available');
+ if(adapter){
+  const info=adapter.info||{};add('GPU','pass',[info.vendor,info.architecture,info.description].filter(Boolean).join(' ')||'name hidden by browser');
+  const features=['clip-distances','depth32float-stencil8','texture-compression-bc','depth-clip-control','float32-filterable','float32-blendable'];
+  for(const f of features)add(f,adapter.features.has(f)?'pass':'warn',adapter.features.has(f)?'supported':'missing; may require a slower fallback');
+  add('Max GPU buffer',adapter.limits.maxBufferSize>=1073741824?'pass':'warn',gib(adapter.limits.maxBufferSize));
+  const requiredLimits={};for(const n of ['maxVertexAttributes','maxVertexBuffers','maxInterStageShaderVariables','maxInterStageShaderComponents','maxSampledTexturesPerShaderStage','maxSamplersPerShaderStage','maxUniformBuffersPerShaderStage','maxBindingsPerBindGroup','maxColorAttachmentBytesPerSample'])if(n in adapter.limits)requiredLimits[n]=adapter.limits[n];
+  let device;try{device=await adapter.requestDevice({requiredLimits,requiredFeatures:features.filter(f=>adapter.features.has(f))});const canvas=document.createElement('canvas');const ctx=canvas.getContext('webgpu');ctx.configure({device,format:navigator.gpu.getPreferredCanvasFormat()});ctx.unconfigure();need('Renderer device',true,'created and canvas configured')}catch(e){need('Renderer device',false,e.message)}finally{device?.destroy()}
+ }
+ try{await navigator.storage.getDirectory();need('OPFS browser storage',true,'available')}catch(e){need('OPFS browser storage',false,e.message)}
+ try{const {quota=0,usage=0}=await navigator.storage.estimate();const free=quota-usage;add('Estimated site quota',free>=8e9?'pass':'warn',gib(free)+' free under site quota (not physical disk free)')}catch{add('Estimated site quota','warn','unavailable')}
+ add('Reported device RAM','warn',navigator.deviceMemory?navigator.deviceMemory+' GB (rounded browser estimate; usable RAM unknown)':'not exposed');
+ add('CPU threads','pass',String(navigator.hardwareConcurrency||'unknown'));
+ add('Touch points',navigator.maxTouchPoints?'pass':'warn',String(navigator.maxTouchPoints));
+ }catch(e){add('Unexpected diagnostic error','fail',String(e))}
+ summary.textContent=fail?fail+' blocker(s), '+warn+' warning(s). Not ready for the current port.':'No tested hard blockers; '+warn+' warning(s). A real game launch is still required.';
+ summary.className=fail?'fail':'pass';$('run').disabled=false;$('copy').disabled=false;
+}
+$('run').onclick=check;
+$('copy').onclick=async()=>{const t=['Liberty Web Mobile diagnostic v0.1',summary.textContent,...results,navigator.userAgent].join('\n');try{await navigator.clipboard.writeText(t);$('copy').textContent='Copied'}catch{prompt('Copy report:',t)}};
+prepare();
+</script></html>

@@ -11,6 +11,8 @@ This branch is for testing the existing web port on Apple devices while leaving 
 
 - A GitHub-hosted standalone Emscripten 7.0.5 build targeted Safari 27.3; the compiler emitted a MEMORY64 compatibility warning, but the generated binary ran successfully on this iPhone in **both Safari and Chrome**. The test confirmed an 8-byte pointer size, proxied main, pthread/shared memory, and temporary WasmFS file I/O. It did not test game launch, large memory growth, or the port's asynchronous fetch backend.
 
+- Both standalone compiled WasmFS fetch tests (stock and conservative JS-library override) subsequently reported `ALL FETCH TESTS PASSED` in Safari on the iPhone. Each reported disc length 7,835,492,352 bytes and successful 65,536-byte `pread` operations at offsets 0, 1 MiB, 2 MiB, 2 GiB, 4 GiB and the last 64 KiB of the disc. This confirms sampled read access through the real fetch backend; it does not exercise installation, sustained streaming, full-size allocations, or gameplay.
+
 ## What this branch changes
 
 - `GTA4_WEB_IOS_COMPAT=1` adds `-sMIN_SAFARI_VERSION=270300` at link time. This requests Safari 27.3 as the minimum target, not a runtime UA-check bypass. The toolchain may still reject or override this target if its feature matrix does not recognize the necessary features.

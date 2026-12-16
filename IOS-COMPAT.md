@@ -13,6 +13,9 @@ This branch is for testing the existing web port on Apple devices while leaving 
 
 - Both standalone compiled WasmFS fetch tests (stock and conservative JS-library override) subsequently reported `ALL FETCH TESTS PASSED` in Safari on the iPhone. Each reported disc length 7,835,492,352 bytes and successful 65,536-byte `pread` operations at offsets 0, 1 MiB, 2 MiB, 2 GiB, 4 GiB and the last 64 KiB of the disc. This confirms sampled read access through the real fetch backend; it does not exercise installation, sustained streaming, full-size allocations, or gameplay.
 
+- The dependency-only GitHub Actions preflight passed after generating FFmpeg's native wasm64 cross-target configuration in the CI checkout. This validates compilation of supporting static libraries, not the final game executable or linking.
+- The nested-worker I/O diagnostic exercises file access on a second C++ thread plus a synthetic OPFS write/read roundtrip; its output is diagnostic only. No disc bytes are copied to persistent storage by this test.
+
 ## What this branch changes
 
 - `GTA4_WEB_IOS_COMPAT=1` adds `-sMIN_SAFARI_VERSION=270300` at link time. This requests Safari 27.3 as the minimum target, not a runtime UA-check bypass. The toolchain may still reject or override this target if its feature matrix does not recognize the necessary features.

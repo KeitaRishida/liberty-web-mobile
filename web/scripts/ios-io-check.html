@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liberty Web Mobile | Local I/O check</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#12161c;color:#f4f5f6}
+body{max-width:720px;margin:32px auto;padding:0 18px}
+h1{font-size:25px}p{line-height:1.5;color:#bbc3cd}
+button{font:inherit;padding:12px 16px;border:1px solid #64748b;border-radius:8px;background:#222c3a;color:white;margin:0 6px 6px 0}
+button:disabled{opacity:.5}pre{padding:14px;background:#090d12;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<h1>Local browser I/O check</h1>
+<p>Run this on the same localhost server as your existing port, with the game tab closed. It tests a few small disc ranges in a worker and writes a temporary 64 KiB browser-storage test file. Nothing is uploaded, and the disc is never modified.</p>
+<button id="run">Run I/O checks</button><button id="stop" disabled>Stop</button><button id="copy" disabled>Copy report</button>
+<p id="status" role="status">Ready.</p><pre id="log" aria-live="polite"></pre>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let worker=null, blobURL=null, timer=null, report=[];
+const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+function log(s){report.push(s);$('log').textContent=report.join('\n');$('copy').disabled=false;}
+function finish(status){
+  if(timer!==null)clearTimeout(timer);timer=null;
+  if(worker)worker.terminate();worker=null;
+  if(blobURL)URL.revokeObjectURL(blobURL);blobURL=null;
+  $('status').textContent=status;$('run').disabled=!local;$('stop').disabled=true;
+}
+function workerMain(){
+  'use strict';
+  const send=(s)=>postMessage({line:s});
+  async function range(url,start,length){
+    const end=start+length-1, controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),15000);
+    const t=performance.now();
+    try{
+      const response=await fetch(url,{headers:{Range:'bytes='+start+'-'+end},cache:'no-store',signal:controller.signal});
+      if(response.status!==206){controller.abort();throw Error('expected HTTP 206, got '+response.status);}
+      const header=response.headers.get('Content-Range')||'';
+      const m=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(header);
+      if(!m||Number(m[1])!==start||Number(m[2])!==end||Number(m[3])<=end){
+        controller.abort();throw Error('unexpected Content-Range: '+header);
+      }
+      const data=await response.arrayBuffer();
+      if(data.byteLength!==length)throw Error('short response: '+data.byteLength+' bytes');
+      send('PASS range '+start+'–'+end+' ('+data.byteLength+' bytes, '+Math.round(performance.now()-t)+' ms)');
+      return Number(m[3]);
+    }finally{clearTimeout(timeout);}
+  }
+  async function storage(){
+    const root=await navigator.storage.getDirectory();
+    const name='liberty-io-test-'+Date.now()+'-'+Math.random().toString(36).slice(2)+'.tmp';
+    let file,handle;
+    try{
+      file=await root.getFileHandle(name,{create:true});
+      handle=await file.createSyncAccessHandle();
+      const data=new Uint8Array(65536);data[0]=19;data[65535]=231;
+      if(handle.write(data,{at:0})!==data.length)throw Error('short write');
+      handle.flush();
+      const got=new Uint8Array(data.length);
+      if(handle.read(got,{at:0})!==data.length||got[0]!==19||got[65535]!==231)throw Error('read verification failed');
+      send('PASS OPFS synchronous worker read/write (64 KiB)');
+    }finally{
+      if(handle)handle.close();
+      if(file)await root.removeEntry(name);
+    }
+  }
+  onmessage=async({data:{url}})=>{
+    let failures=0;
+    send('Worker isolation: '+self.crossOriginIsolated);
+    send('Worker SharedArrayBuffer: '+typeof SharedArrayBuffer);
+    if(!self.crossOriginIsolated||typeof SharedArrayBuffer!=='function')failures++;
+    try{
+      const size=await range(url,0,1048576);
+      if(size<4295032832)throw Error('disc is too small for the 4 GiB boundary test');
+      send('Disc length from response: '+size+' bytes');
+      await range(url,2147483648,65536);
+      await range(url,4294967296,65536);
+      await range(url,size-65536,65536);
+      await Promise.all([range(url,1048576,131072),range(url,2097152,131072)]);
+      send('PASS sequential and parallel HTTP range requests');
+    }catch(e){failures++;send('FAIL HTTP range test: '+e.message);}
+    try{await storage();}catch(e){failures++;send('FAIL OPFS test: '+e.message);}
+    postMessage({done:true,failures});
+  };
+}
+$('run').onclick=()=>{
+  if(!local)return;
+  report=[];$('log').textContent='';$('run').disabled=true;$('stop').disabled=false;$('status').textContent='Testing…';
+  log('Liberty local I/O check v0.1');log(navigator.userAgent);log('Page isolation: '+crossOriginIsolated);
+  try{
+    blobURL=URL.createObjectURL(new Blob(['('+workerMain.toString()+')();'],{type:'text/javascript'}));
+    worker=new Worker(blobURL);
+    worker.onmessage=({data})=>{if(data.line)log(data.line);if(data.done)finish(data.failures?data.failures+' failure(s).':'All tested I/O checks passed. Game compatibility is not guaranteed.');};
+    worker.onerror=e=>{log('FAIL worker: '+e.message);finish('Worker failed.');};
+    timer=setTimeout(()=>{log('TIMEOUT: worker did not finish within 120 seconds.');finish('Check timed out.');},120000);
+    worker.postMessage({url:new URL('/iso/gta4.iso',location.origin).href});
+  }catch(e){log('FAIL '+e.message);finish('Could not start worker.');}
+};
+$('stop').onclick=()=>{log('Stopped by user. A temporary liberty-io-test file may remain if stopped during the storage check.');finish('Stopped.');};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(report.join('\n'));}catch{prompt('Copy report:',report.join('\n'));}};
+if(!local){$('run').disabled=true;$('status').textContent='Open this file through your local game server (not GitHub Pages).';}
+</script>
+</html>

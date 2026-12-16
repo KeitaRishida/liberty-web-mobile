@@ -1,0 +1,130 @@
+name: iOS nested worker I/O diagnostic
+on:
+  push:
+    branches: [ios-compat]
+    paths: ['.github/workflows/ios-installer-io-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nested-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tested Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 7.0.5
+          ./emsdk activate 7.0.5
+      - name: Compile installer-shaped standalone I/O test
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          out="$RUNNER_TEMP/ios-nested-io"
+          mkdir -p "$out"
+          cat > "$RUNNER_TEMP/nested-io.cpp" <<'CPP'
+          #include <emscripten/wasmfs.h>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdio>
+          #include <cerrno>
+          #include <cstdint>
+          #include <cstring>
+          #include <string>
+          #include <thread>
+          #include <vector>
+          #include <sys/stat.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+
+          int exercise() {
+            std::puts("NESTED: entered installer-shaped worker");
+            std::puts("BEGIN: open remote file by path");
+            int fd = open("/diagnostic-source", O_RDONLY);
+            if (fd < 0) { std::printf("FAIL: open errno=%d\n", errno); return 1; }
+            struct stat st{};
+            std::puts("BEGIN: fstat on nested thread");
+            if (fstat(fd, &st) || st.st_size < (1LL<<32)) {
+              std::printf("FAIL: fstat errno=%d\n", errno); close(fd); return 2;
+            }
+            std::printf("PASS: file length=%lld\n", (long long)st.st_size);
+            std::vector<unsigned char> buffer(1u<<20);
+            const off_t offsets[] = {0, 65536, 1048576, 4194304, (1LL<<31), (1LL<<32), st.st_size-(1u<<20)};
+            for (off_t pos : offsets) {
+              std::printf("BEGIN: nested pread offset=%lld\n",(long long)pos);
+              ssize_t n = pread(fd, buffer.data(), buffer.size(), pos);
+              if (n != (ssize_t)buffer.size()) {
+                std::printf("FAIL: pread result=%lld errno=%d\n",(long long)n,errno); close(fd); return 3;
+              }
+              std::printf("PASS: nested pread bytes=%lld\n",(long long)n);
+            }
+            close(fd);
+            std::puts("PASS: nested remote I/O");
+            // Write only synthetic bytes, never the source file's contents.
+            std::fill(buffer.begin(),buffer.end(),0xA5);
+            std::string path = "/diagnostic-opfs/ios-nested-" +
+              std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".tmp";
+            std::puts("BEGIN: nested OPFS create");
+            int out = open(path.c_str(), O_CREAT|O_EXCL|O_RDWR, 0600);
+            if (out < 0) { std::printf("FAIL: OPFS open errno=%d\n",errno); return 4; }
+            int result=0;
+            for (int i=0; i<16; ++i) {
+              if(write(out,buffer.data(),buffer.size())!=(ssize_t)buffer.size()) { result=5; break; }
+              if((i+1)%4==0) std::printf("PASS: synthetic OPFS write %d MiB\n",i+1);
+            }
+            if(!result && fsync(out)!=0) { std::puts("FAIL: fsync"); result=6; }
+            if(!result) {
+              std::fill(buffer.begin(),buffer.end(),0);
+              ssize_t got = pread(out,buffer.data(),buffer.size(),15LL<<20);
+              if(got!=(ssize_t)buffer.size()) result=7;
+              else for(auto b:buffer) if(b!=0xA5) { result=8; break; }
+            }
+            close(out);
+            if(unlink(path.c_str())!=0) std::puts("WARN: scratch cleanup failed");
+            if(result) std::printf("FAIL: synthetic OPFS roundtrip code=%d\n",result);
+            else std::puts("PASS: synthetic 16 MiB OPFS roundtrip");
+            return result;
+          }
+
+          int main() {
+            setvbuf(stdout,nullptr,_IONBF,0);
+            std::puts("START: proxied main");
+            auto source=wasmfs_create_fetch_backend("/iso/gta4.iso",4u<<20);
+            int fd=wasmfs_create_file("/diagnostic-source",0444,source);
+            if(fd<0) { std::puts("FAIL: source mount"); return 1; }
+            close(fd);
+            std::puts("PASS: source mount");
+            auto opfs=wasmfs_create_opfs_backend();
+            if(!opfs || wasmfs_create_directory("/diagnostic-opfs",0777,opfs)<0) {
+              std::puts("FAIL: OPFS mount"); return 2;
+            }
+            std::puts("PASS: WasmFS OPFS mount");
+            std::atomic<int> result{-1};
+            std::puts("BEGIN: spawn nested worker");
+            std::thread child([&]{result.store(exercise(),std::memory_order_release);});
+            while(result.load(std::memory_order_acquire)<0) {
+              std::this_thread::sleep_for(std::chrono::seconds(2));
+              if(result.load(std::memory_order_acquire)<0) std::puts("HEARTBEAT: waiting for nested worker");
+            }
+            child.join();
+            if(result==0) std::puts("ALL NESTED I/O TESTS PASSED (not a game launch)");
+            return result.load();
+          }
+          CPP
+          # Standalone test uses no game source, executable or bundled game assets.
+          em++ "$RUNNER_TEMP/nested-io.cpp" -include algorithm -O2 -std=c++20 -sMEMORY64 -pthread -msimd128 -sMIN_SAFARI_VERSION=270300 -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=16GB -sPTHREAD_POOL_SIZE=8 -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0 -sFORCE_FILESYSTEM -sENVIRONMENT=web,worker -sPTHREAD_POOL_SIZE_STRICT=0 --js-library "$GITHUB_WORKSPACE/web/scripts/wasmfs_fetch.js" -o "$out/index.html" 2>&1 | tee "$out/build.log"
+          test -s "$out/index.wasm"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-nested-io
+          path: ${{ runner.temp }}/ios-nested-io/
+          if-no-files-found: warn
+          retention-days: 3

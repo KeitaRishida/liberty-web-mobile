@@ -112,6 +112,35 @@ jobs:
           cd "$RUNNER_TEMP/emsdk"
           ./emsdk install 7.0.5
           ./emsdk activate 7.0.5
+      - name: Generate FFmpeg configuration for wasm64
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          logs="$RUNNER_TEMP/dependency-logs"
+          mkdir -p "$logs"
+          cd glue/rexglue-sdk-main/thirdparty/FFmpeg
+          # Configure the actual cross target instead of selecting a native OS header.
+          # Keep the enabled codec/parser/BSF set aligned with the CMake overlay.
+          trap 'if test -f ffbuild/config.log; then cp ffbuild/config.log "$logs/ffmpeg-probes.log"; fi' EXIT
+          emconfigure ./configure \
+            --arch=wasm64 --target-os=none --enable-cross-compile \
+            --cc=emcc --cxx=em++ --ar=emar --ranlib=emranlib --nm=emnm \
+            --extra-cflags="-m64 -pthread -msimd128" \
+            --extra-ldflags="-m64 -pthread" \
+            --disable-asm --disable-inline-asm --disable-x86asm \
+            --disable-autodetect --disable-programs --disable-doc --disable-network \
+            --disable-avdevice --disable-avformat --disable-avfilter \
+            --disable-swresample --disable-swscale --disable-postproc \
+            --disable-symver --disable-everything \
+            --enable-avcodec --enable-avutil --enable-pthreads \
+            --enable-decoder=mp3float,mp3,wmapro,wmav2,xmaframes \
+            --enable-parser=mpegaudio --enable-bsf=null \
+            2>&1 | tee "$logs/ffmpeg-configure.log"
+          cp config.h "$logs/ffmpeg-config.h"
+          cp libavutil/avconfig.h "$logs/ffmpeg-avconfig.h"
+          grep -q '^#define CONFIG_XMAFRAMES_DECODER 1' config.h
+          grep -q '^#define CONFIG_WMAPRO_DECODER 1' config.h
       - name: Configure and compile third-party libraries
         shell: bash
         run: |

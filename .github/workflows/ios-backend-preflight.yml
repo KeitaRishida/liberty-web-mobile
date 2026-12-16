@@ -1,0 +1,131 @@
+name: iOS fetch backend and build prerequisites
+
+on:
+  push:
+    branches: [ios-compat]
+    paths:
+      - '.github/workflows/ios-backend-preflight.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tested Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 7.0.5
+          ./emsdk activate 7.0.5
+      - name: Compile read-only WasmFS range tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          out="$RUNNER_TEMP/ios-fetch-smoke"
+          mkdir -p "$out/stock" "$out/conservative"
+          em++ --version > "$out/compiler-version.txt"
+          cat > "$RUNNER_TEMP/fetch-smoke.cpp" <<'CPP'
+          #include <emscripten/wasmfs.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <cstdio>
+          #include <cstdint>
+          #include <cerrno>
+          #include <cstring>
+          #include <vector>
+          int main() {
+            setvbuf(stdout, nullptr, _IONBF, 0);
+            std::puts("START: proxied main");
+            backend_t backend = wasmfs_create_fetch_backend("/iso/gta4.iso", 4u << 20);
+            if (!backend) { std::puts("FAIL: backend"); return 1; }
+            std::puts("PASS: created fetch backend");
+            int fd = wasmfs_create_file("/read-only-test", 0444, backend);
+            if (fd < 0) { std::puts("FAIL: mount"); return 2; }
+            std::puts("PASS: mounted read-only file");
+            struct stat st{};
+            std::puts("BEGIN: fstat");
+            if (fstat(fd, &st) != 0 || st.st_size < (1LL<<32)) {
+              std::printf("FAIL: stat size=%lld errno=%d\n", (long long)st.st_size, errno);
+              return 3;
+            }
+            std::printf("PASS: fstat size=%lld\n", (long long)st.st_size);
+            const off_t offsets[] = {0, 1048576, 2097152, (1LL<<31), (1LL<<32), st.st_size-65536};
+            std::vector<char> bytes(65536);
+            for (off_t pos : offsets) {
+              std::printf("BEGIN: pread offset=%lld\n", (long long)pos);
+              ssize_t got = pread(fd, bytes.data(), bytes.size(), pos);
+              if (got != (ssize_t)bytes.size()) {
+                std::printf("FAIL: pread result=%lld errno=%d\n", (long long)got, errno);
+                return 4;
+              }
+              std::printf("PASS: pread offset=%lld bytes=%lld\n", (long long)pos, (long long)got);
+            }
+            close(fd);
+            std::puts("ALL FETCH TESTS PASSED");
+            return 0;
+          }
+          CPP
+          common=(-O2 -std=c++20 -sMEMORY64 -pthread -msimd128 -sMIN_SAFARI_VERSION=270300 -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=16GB -sPTHREAD_POOL_SIZE=8 -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0 -sFORCE_FILESYSTEM -sENVIRONMENT=web,worker -sPTHREAD_POOL_SIZE_STRICT=0)
+          em++ "$RUNNER_TEMP/fetch-smoke.cpp" "${common[@]}" -o "$out/stock/index.html" 2>&1 | tee "$out/stock/build.log"
+          em++ "$RUNNER_TEMP/fetch-smoke.cpp" "${common[@]}" --js-library "$GITHUB_WORKSPACE/web/scripts/wasmfs_fetch.js" -o "$out/conservative/index.html" 2>&1 | tee "$out/conservative/build.log"
+          test -s "$out/stock/index.wasm"
+          test -s "$out/conservative/index.wasm"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-fetch-smoke
+          path: ${{ runner.temp }}/ios-fetch-smoke/
+          if-no-files-found: warn
+          retention-days: 3
+
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize required public library submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=glue/rexglue-sdk-main/thirdparty
+          libs=(cli11 libmspack FFmpeg tomlplusplus simde xxHash spdlog fmt snappy utfcpp imgui sdl3 o1heap vulkan-headers inja)
+          paths=()
+          for lib in "${libs[@]}"; do paths+=("$base/$lib"); done
+          git submodule update --init --depth 1 --jobs 4 -- thirdparty/json "${paths[@]}"
+      - name: Install tested Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 7.0.5
+          ./emsdk activate 7.0.5
+      - name: Configure and compile third-party libraries
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          mkdir -p "$RUNNER_TEMP/dependency-logs"
+          em++ --version | tee "$RUNNER_TEMP/dependency-logs/compiler-version.txt"
+          emcmake cmake -S web/thirdparty -B web/build-tp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-m64 -pthread -msimd128" -DCMAKE_CXX_FLAGS="-m64 -pthread -msimd128 -fno-char8_t -DFMT_USE_CONSTEVAL=0" 2>&1 | tee "$RUNNER_TEMP/dependency-logs/configure.log"
+          cmake --build web/build-tp --parallel 2 2>&1 | tee "$RUNNER_TEMP/dependency-logs/build.log"
+          find web/build-tp -name '*.a' -print | tee "$RUNNER_TEMP/dependency-logs/static-libraries.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-dependency-logs
+          path: ${{ runner.temp }}/dependency-logs/
+          if-no-files-found: warn
+          retention-days: 3

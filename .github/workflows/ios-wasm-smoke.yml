@@ -1,0 +1,88 @@
+name: iOS WebAssembly compatibility smoke test
+
+on:
+  push:
+    branches: [ios-compat]
+    paths:
+      - '.github/workflows/ios-wasm-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install latest
+          ./emsdk activate latest
+      - name: Compile a standalone threaded WebAssembly test
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          mkdir -p "$RUNNER_TEMP/ios-wasm-smoke"
+          cd "$RUNNER_TEMP/ios-wasm-smoke"
+          em++ --version | tee compiler-version.txt
+          cat > smoke.cpp <<'CPP'
+          #include <atomic>
+          #include <cstdint>
+          #include <cstdio>
+          #include <thread>
+          #include <cstring>
+          #include <cstdlib>
+
+          int main() {
+            std::puts("PASS: WebAssembly runtime and proxied main started");
+            std::fflush(stdout);
+            std::printf("Pointer size: %zu bytes\n", sizeof(void*));
+            if (sizeof(void*) != 8) return 1;
+            std::atomic<uint64_t> counter{0};
+            std::thread thread([&] { counter.store(42); });
+            thread.join();
+            if (counter.load() != 42) return 2;
+            std::puts("PASS: pthread and shared 64-bit memory");
+            std::fflush(stdout);
+            FILE* f = std::fopen("/smoke-test.bin", "wb");
+            if (!f) return 3;
+            const char data[] = "wasmfs smoke";
+            if (std::fwrite(data, 1, sizeof(data), f) != sizeof(data)) return 4;
+            std::fclose(f);
+            f = std::fopen("/smoke-test.bin", "rb");
+            if (!f) return 5;
+            char readback[sizeof(data)]{};
+            const size_t n = std::fread(readback, 1, sizeof(readback), f);
+            std::fclose(f);
+            std::remove("/smoke-test.bin");
+            if (n != sizeof(data) || std::memcmp(data, readback, sizeof(data))) return 6;
+            std::puts("PASS: WasmFS temporary in-memory file I/O");
+            std::fflush(stdout);
+            std::puts("ALL SMOKE TESTS PASSED (not a game launch)");
+            return 0;
+          }
+          CPP
+          em++ smoke.cpp -O2 -std=c++20 -sMEMORY64 -pthread -msimd128 \
+            -sMIN_SAFARI_VERSION=270300 -sALLOW_MEMORY_GROWTH \
+            -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=16GB \
+            -sPTHREAD_POOL_SIZE=8 -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB \
+            -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0 \
+            -sFORCE_FILESYSTEM -sENVIRONMENT=web,worker -sPTHREAD_POOL_SIZE_STRICT=0 \
+            -o index.html 2>&1 | tee build.log
+          test -s index.js
+          test -s index.wasm
+          rm smoke.cpp
+      - name: Upload standalone test and compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-wasm-smoke
+          path: ${{ runner.temp }}/ios-wasm-smoke/
+          if-no-files-found: warn
+          retention-days: 3

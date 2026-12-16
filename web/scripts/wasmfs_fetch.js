@@ -30,9 +30,20 @@ addToLibrary({
     // (the cache in JavaScript memory: 320 MB, or 96 MB on a device with 4 GB
     // or less - a Chromebook, a phone - where the page's memory is what runs
     // out; the browser's own cache still has the bytes)
-    const deviceMemory = (typeof navigator !== 'undefined' && navigator.deviceMemory) || 8;
-    const BLOCK = 1 << 20, RUN = 4, READ_AHEAD = 32 << 20, LANES = 8, TRIES = 8;
-    const CACHE = (deviceMemory <= 4 ? 96 : 320) << 20;
+    // Apple WebKit hides deviceMemory, including Chrome on iOS. Avoid treating
+    // an unreported RAM size as proof that the renderer has 8 GB available.
+    // Conservative I/O is experimental; it reduces buffered bytes and
+    // outstanding requests, but may trade throughput for stability.
+    const nav = typeof navigator !== 'undefined' ? navigator : {};
+    const ua = nav.userAgent || '';
+    const appleWebKit = /AppleWebKit/.test(ua) && !/(Chrome|Chromium|Edg|OPR)\//.test(ua);
+    const appleMobile = /iPhone|iPad|iPod/.test(ua);
+    const reportedMemory = Number(nav.deviceMemory);
+    const conservative = appleMobile || (appleWebKit && !Number.isFinite(reportedMemory));
+    const deviceMemory = Number.isFinite(reportedMemory) && reportedMemory > 0 ? reportedMemory : 8;
+    const BLOCK = 1 << 20, RUN = conservative ? 1 : 4;
+    const READ_AHEAD = (conservative ? 8 : 32) << 20, LANES = conservative ? 2 : 8, TRIES = 8;
+    const CACHE = (conservative || deviceMemory <= 4 ? 96 : 320) << 20;
     const files = new Map();      // file pointer -> {url, size, blocks: Map(index -> Uint8Array), pending: Map(index -> Promise), cursors}
     const lru = new Map();        // `${file}:${index}` -> [state, index], oldest first
     let cached = 0, active = 0, fetched = 0;

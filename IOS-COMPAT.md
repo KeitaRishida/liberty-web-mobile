@@ -1,0 +1,35 @@
+# Experimental iOS / WebKit compatibility branch
+
+This branch is for testing the existing web port on Apple devices while leaving `main` unchanged. It is not a playable iOS release. Keep your own legally obtained disc and title update on your device; do not upload them to this repository.
+
+## Observed on an iPhone 16 Pro (iOS 27.3)
+
+- The device capability check passed shared memory64, WebGPU, BC textures, float32 features and browser storage.
+- Chrome on iOS initialized the existing engine and renderer, then stopped at disc reading. The local server finished transmitting the first 1 MiB range; sampled direct reads beyond 4 GiB also succeeded.
+- Safari rejected v0.1.9 with an Emscripten message that it was built without Safari support. This is separate from the Chrome hang; the cause of the hang is not yet established.
+
+## What this branch changes
+
+- `GTA4_WEB_IOS_COMPAT=1` adds `-sMIN_SAFARI_VERSION=270300` at link time. This requests Safari 27.3 as the minimum target, not a runtime UA-check bypass. The toolchain may still reject or override this target if its feature matrix does not recognize the necessary features.
+- Apple WebKit's mobile / unreported-memory path uses a smaller fetch cache (96 MiB), fewer parallel transfers (2), single-block requests, and less look-ahead (8 MiB). This is an experiment to reduce memory and I/O pressure, **not a proven fix** for the first-range freeze. Chromium on non-Apple platforms retains the existing limits.
+- `web/scripts/ios-io-check.html` is a small standalone test for the local server. It reads only a few bounded HTTP ranges, tests a dedicated worker and tests a temporary 64 KiB OPFS file. It does not extract or modify the source disc, or upload anything. Close the running game tab before testing.
+
+## Test the existing v0.1.9 installation without a rebuild
+
+Copy `web/scripts/ios-io-check.html` from this branch to the existing port's served directory, `web/build/link/`. Keep the local Python launcher running, then open `http://localhost:8765/ios-io-check.html` in Chrome and Safari independently. This page does not require loading the game engine. Only run it with the server bound to localhost, not a public origin. Send the report, not the disc. A timeout or failure distinguishes a browser I/O issue from a failure specific to the engine, but passing does not prove the engine works.
+
+Example on the iSH setup already used in testing (stop the server with Ctrl+C beforehand):
+
+```sh
+cd ~/gta4-web-v0.1.9/gta4-web-v0.1.9
+wget -O web/build/link/ios-io-check.html https://raw.githubusercontent.com/KeitaRishida/liberty-web-mobile/ios-compat/web/scripts/ios-io-check.html
+python3 play.py "/mnt/gta4/Grand Theft Auto IV.iso" /mnt/gta4/TU_*
+```
+
+If needed, mount the original Files folder again before restarting. This uses your existing files; no duplicate ISO is needed.
+
+## Building for WebKit (developer note)
+
+The existing upstream build instructions and prerequisites still apply, including its Emscripten SDK, generated inputs and third-party build. After preparing the build directory as upstream describes, use the updated scripts from this branch and set `GTA4_WEB_IOS_COMPAT=1` when invoking the existing rebuild / link process. Check `link/link.log` for target incompatibility warnings or errors. Do not suppress a toolchain incompatibility by simply deleting browser checks.
+
+No rebuilt binary, game files, or successful gameplay validation is included in this branch. Keep the existing installation until a compatible build is independently verified.

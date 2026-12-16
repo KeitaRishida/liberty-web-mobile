@@ -6,6 +6,7 @@ This branch is for testing the existing web port on Apple devices while leaving 
 
 - The device capability check passed shared memory64, WebGPU, BC textures, float32 features and browser storage.
 - Chrome on iOS initialized the existing engine and renderer, then stopped at disc reading. The local server finished transmitting the first 1 MiB range; sampled direct reads beyond 4 GiB also succeeded.
+- The standalone I/O check subsequently passed sampled HTTP ranges at 0, 2 GiB, 4 GiB and the end of the disc, parallel range requests, dedicated worker isolation/shared memory availability, and a small synchronous OPFS write/read. This excludes basic failures in these tested paths, not runtime-specific deadlocks or large storage allocations.
 - Safari rejected v0.1.9 with an Emscripten message that it was built without Safari support. This is separate from the Chrome hang; the cause of the hang is not yet established.
 
 ## What this branch changes

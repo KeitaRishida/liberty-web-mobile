@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Offline storage transfer</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 system-ui,sans-serif}body{margin:0 auto;padding:24px 18px;max-width:650px;background:#121416;color:#eee}h1{font-size:1.8rem}section{border:1px solid #45494d;border-radius:12px;padding:16px;margin:16px 0}button,input{font:inherit}button{border:0;border-radius:8px;padding:12px 18px;background:#d9e4ff;color:#101a31;font-weight:650;cursor:pointer}button:disabled{opacity:.5}progress{width:100%;height:16px}#status{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7d9ff}small{color:#bcc0c4}input[type=file]{width:100%}label{display:block;margin:12px 0}
+</style></head><body>
+<h1>Offline storage transfer</h1>
+<p>Move locally installed browser files between devices without a network service. This page only accesses the browser storage for <strong id="origin"></strong>.</p>
+<p><strong>Close every game tab first.</strong> Keep this tab open until the transfer finishes. Export and import with the same browser address used by the game; <code>localhost</code> and <code>127.0.0.1</code> have separate storage.</p>
+<section><h2>1. Export on the computer</h2><p>After a successful game installation, save the browser's private files to a single archive. Chrome or Edge on a computer is required for direct-to-disk export.</p><button id="export">Export installed files</button></section>
+<section><h2>2. Import on the phone</h2><p>Choose the archive you copied to this device. Files are written in small chunks. Existing browser data is never deleted automatically.</p><input id="file" type="file" accept=".opfsbackup,application/octet-stream">
+<label><input type="checkbox" id="overwrite"> Replace files with matching names (use only if replacing an incomplete installation). This can overwrite saves with the same names.</label>
+<button id="import" disabled>Import installed files</button></section>
+<progress id="progress" max="1" value="0"></progress><p id="status" role="status" aria-live="polite">Ready.</p>
+<p><small>No data is sent anywhere. The archive contains all private files at this exact browser origin, including possible saves. Keep it private. It is not a game or an executable.</small></p>
+<script id="worker-source" type="text/plain">
+const MAGIC = 'OPFSBK01';
+const MAX_HEADER=16*1024*1024, CHUNK=4*1024*1024;
+function pathsafe(p){return Array.isArray(p)&&p.length>0&&p.length<=128&&p.every(s=>typeof s==='string'&&s.length>0&&s!=='.'&&s!=='..'&&!/[\/\\\x00-\x1f]/.test(s))}
+function fail(m){throw new Error(m)}
+async function parent(root,p,create){let d=root;for(const n of p.slice(0,-1))d=await d.getDirectoryHandle(n,{create});return d}
+async function exists(root,p){try{const d=await parent(root,p,false);try{await d.getFileHandle(p.at(-1));return true}catch(e){if(e.name==='NotFoundError')return false;throw e}}catch(e){if(e.name==='NotFoundError')return false;throw e}}
+async function readManifest(file){
+  const b=new Uint8Array(await file.slice(0,12).arrayBuffer());
+  if(b.length!==12||new TextDecoder().decode(b.slice(0,8))!==MAGIC)fail('Not an OPFS storage archive.');
+  const n=new DataView(b.buffer).getUint32(8,true);
+  if(!n||n>MAX_HEADER||12+n>file.size)fail('Invalid archive header.');
+  const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await file.slice(12,12+n).arrayBuffer()));
+  if(m.version!==1||!Array.isArray(m.files)||!Array.isArray(m.dirs)||!m.files.length)fail('Invalid or empty archive.');
+  let total=0;const files=new Set(),dirs=new Set();
+  for(const p of m.dirs){if(!pathsafe(p))fail('Invalid directory name.');const k=JSON.stringify(p);if(dirs.has(k))fail('Duplicate directory.');dirs.add(k)}
+  for(const x of m.files){if(!x||!pathsafe(x.path)||!Number.isSafeInteger(x.size)||x.size<0)fail('Invalid file entry.');const k=JSON.stringify(x.path);if(files.has(k)||dirs.has(k))fail('Duplicate/conflicting archive path.');files.add(k);total+=x.size;if(!Number.isSafeInteger(total))fail('Archive too large.')}
+  for(const x of [...m.dirs,...m.files.map(f=>f.path)])for(let i=1;i<x.length;i++)if(files.has(JSON.stringify(x.slice(0,i))))fail('Conflicting archive paths.');
+  if(12+n+total!==file.size)fail('Archive size mismatch. Copy the complete file again.');
+  return {m,offset:12+n,total};
+}
+self.onmessage=async({data:{file,overwrite}})=>{
+ try{
+  const {m,offset,total}=await readManifest(file), root=await navigator.storage.getDirectory();
+  let collisions=0,existingBytes=0;
+  for(const f of m.files){if(await exists(root,f.path)){collisions++;const d=await parent(root,f.path,false);existingBytes+=(await (await d.getFileHandle(f.path.at(-1))).getFile()).size}}
+  if(collisions&&!overwrite)fail(collisions+' destination file(s) already exist. Nothing was changed. To replace an incomplete installation, tick the replacement checkbox or back up existing files first.');
+  const est=await navigator.storage.estimate();
+  if(Number.isFinite(est.quota)&&Number.isFinite(est.usage)&&Math.max(0,total-existingBytes)>est.quota-est.usage)fail('Not enough browser storage quota for this archive.');
+  self.postMessage({type:'progress',done:0,total,text:'Archive checked. Importing '+m.files.length+' files…'});
+  for(const p of m.dirs){let d=root;for(const n of p)d=await d.getDirectoryHandle(n,{create:true})}
+  let cursor=offset,done=0,last=0;
+  for(const f of m.files){
+    const d=await parent(root,f.path,true), h=await d.getFileHandle(f.path.at(-1),{create:true}), a=await h.createSyncAccessHandle();
+    try{
+      a.truncate(0);
+      for(let pos=0;pos<f.size;){
+        const n=Math.min(CHUNK,f.size-pos),buf=new Uint8Array(await file.slice(cursor,cursor+n).arrayBuffer());
+        if(buf.length!==n)fail('Unexpected end of archive.');
+        let w=0;while(w<n){const count=a.write(buf.subarray(w),{at:pos+w});if(count<=0)fail('Storage write failed.');w+=count}
+        pos+=n;cursor+=n;done+=n;
+        if(Date.now()-last>200){self.postMessage({type:'progress',done,total,text:'Writing '+f.path.join('/')});last=Date.now()}
+      }
+      a.truncate(f.size);a.flush();
+      if(a.getSize()!==f.size)fail('File size verification failed.');
+    }finally{a.close()}
+  }
+  self.postMessage({type:'done',done,total,text:'Import complete: '+m.files.length+' files. Close this tab, then launch the game at the same origin.'});
+ }catch(e){self.postMessage({type:'error',text:e.message||String(e)})}
+};
+</script>
+<script>
+const $=id=>document.getElementById(id), file=$('file'), ex=$('export'), im=$('import');
+$('origin').textContent=location.origin;
+let busy=false, worker;
+const fmt=n=>(n/1073741824).toFixed(2)+' GiB';
+function lock(b){busy=b;ex.disabled=b||!window.showSaveFilePicker;im.disabled=b||!file.files.length;file.disabled=b;$('overwrite').disabled=b}
+function status(s,done=0,total=0){$('status').textContent=s+(total?'\n'+fmt(done)+' / '+fmt(total):'');$('progress').value=total?done/total:0}
+file.onchange=()=>lock(busy);
+lock(false);
+if(!navigator.storage?.getDirectory){status('Browser private storage is unavailable. Open this page through the local launcher.');ex.disabled=true;im.disabled=true}
+async function inventory(dir,path,dirs,files){
+  for await(const [name,h] of dir.entries()){
+    const p=[...path,name];if(h.kind==='directory'){dirs.push(p);await inventory(h,p,dirs,files)}
+    else{const f=await h.getFile();files.push({path:p,size:f.size,handle:h})}
+  }
+}
+ex.onclick=async()=>{
+ let writer=null;
+ try{
+  const handle=await showSaveFilePicker({suggestedName:'offline-install.opfsbackup',types:[{description:'Browser storage archive',accept:{'application/octet-stream':['.opfsbackup']}}]});
+  lock(true);status('Finding installed files…');
+  const root=await navigator.storage.getDirectory(),dirs=[],files=[];await inventory(root,[],dirs,files);
+  if(!files.length)throw Error('No installed files found at this origin. Finish installation first.');
+  const total=files.reduce((sum,x)=>sum+x.size,0);
+  const manifest=new TextEncoder().encode(JSON.stringify({version:1,dirs,files:files.map(({path,size})=>({path,size}))}));
+  if(manifest.length>16*1024*1024)throw Error('File list too large.');
+  const header=new Uint8Array(12);header.set(new TextEncoder().encode('OPFSBK01'));new DataView(header.buffer).setUint32(8,manifest.length,true);
+  writer=await handle.createWritable();await writer.write(header);await writer.write(manifest);
+  let done=0,last=0;
+  for(const x of files){const f=await x.handle.getFile();if(f.size!==x.size)throw Error('A file changed during export. Close the game before trying again.');
+    for(let p=0;p<f.size;p+=4*1024*1024){const buf=await f.slice(p,Math.min(p+4*1024*1024,f.size)).arrayBuffer();await writer.write(buf);done+=buf.byteLength;if(Date.now()-last>200){status('Exporting '+x.path.join('/'),done,total);last=Date.now()}}
+  }
+  await writer.close();writer=null;status('Export complete: '+files.length+' files. Copy the archive to your phone.',total,total);
+ }catch(e){if(writer)try{await writer.abort()}catch{};status(e.name==='AbortError'?'Export canceled.':'Export failed: '+e.message)}finally{lock(false)}
+};
+im.onclick=()=>{
+ const f=file.files[0];if(!f)return;lock(true);status('Checking archive…');
+ try{
+  const url=URL.createObjectURL(new Blob([$ ('worker-source').textContent],{type:'text/javascript'}));worker=new Worker(url);URL.revokeObjectURL(url);
+  worker.onmessage=({data:m})=>{status(m.text,m.done,m.total);if(m.type==='done'||m.type==='error'){worker.terminate();worker=null;lock(false)}};
+  worker.onerror=e=>{status('Import worker failed: '+e.message);worker.terminate();worker=null;lock(false)};
+  worker.postMessage({file:f,overwrite:$('overwrite').checked});
+ }catch(e){status('Import failed: '+e.message);lock(false)}
+};
+</script>
+</body></html>

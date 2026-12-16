@@ -17,9 +17,16 @@ LIBS=$(find "$B" -name '*.a' ! -name 'libSDL3_test.a')
 mkdir -p "$S/link"
 cd "$S/link" || exit 1
 start=$(date +%s)
+# Opt-in: Safari 27.3 is the first version observed passing our mobile Memory64 test.
+# This targets Safari rather than bypassing the generated browser guard.
+compat_flags=()
+if [ "${GTA4_WEB_IOS_COMPAT:-0}" = 1 ]; then
+  compat_flags+=("-sMIN_SAFARI_VERSION=270300")
+  echo "Experimental Safari target: 27.3+ (runtime compatibility not guaranteed)"
+fi
 em++ -O2 -sMEMORY64 -pthread -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=256MB \
   -sMAXIMUM_MEMORY=16GB -sPTHREAD_POOL_SIZE=8 -sSTACK_SIZE=8MB -Wl,--error-limit=0 \
-  -sDEFAULT_PTHREAD_STACK_SIZE=4MB --js-library "$S/wasmfs_fetch.js" "$@" \
+  -sDEFAULT_PTHREAD_STACK_SIZE=4MB --js-library "$S/wasmfs_fetch.js" "$@" "${compat_flags[@]}" \
   -o gta4.js "$S"/wasm/*.o "$S"/glue-obj/*.o "$S"/crypto-obj/*.o $IMGUI \
   -Wl,--start-group "$S"/librexruntime.a $LIBS -Wl,--end-group > link.log 2>&1
 status=$?

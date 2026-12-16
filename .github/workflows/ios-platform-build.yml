@@ -1,0 +1,98 @@
+name: iOS compatibility platform build
+on:
+  push:
+    branches: [ios-compat]
+    paths: ['.github/workflows/ios-platform-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize required public library submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=glue/rexglue-sdk-main/thirdparty
+          libs=(cli11 libmspack FFmpeg tomlplusplus simde xxHash spdlog fmt snappy utfcpp imgui sdl3 o1heap vulkan-headers inja)
+          paths=()
+          for lib in "${libs[@]}"; do paths+=("$base/$lib"); done
+          git submodule update --init --depth 1 --jobs 4 -- thirdparty/json "${paths[@]}"
+      - name: Install tested Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 7.0.5
+          ./emsdk activate 7.0.5
+      - name: Generate FFmpeg configuration for wasm64
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          logs="$RUNNER_TEMP/dependency-logs"
+          mkdir -p "$logs"
+          cd glue/rexglue-sdk-main/thirdparty/FFmpeg
+          # Configure the actual cross target instead of selecting a native OS header.
+          # Keep the enabled codec/parser/BSF set aligned with the CMake overlay.
+          trap 'if test -f ffbuild/config.log; then cp ffbuild/config.log "$logs/ffmpeg-probes.log"; fi' EXIT
+          emconfigure ./configure \
+            --arch=wasm64 --target-os=none --enable-cross-compile \
+            --cc=emcc --cxx=em++ --ar=emar --ranlib=emranlib --nm=emnm \
+            --extra-cflags="-m64 -pthread -msimd128" \
+            --extra-ldflags="-m64 -pthread" \
+            --disable-asm --disable-inline-asm --disable-x86asm \
+            --disable-autodetect --disable-programs --disable-doc --disable-network \
+            --disable-avdevice --disable-avformat --disable-avfilter \
+            --disable-swresample --disable-swscale --disable-postproc \
+            --disable-symver --disable-everything \
+            --enable-avcodec --enable-avutil --enable-pthreads \
+            --enable-decoder=mp3float,mp3,wmapro,wmav2,xmaframes \
+            --enable-parser=mpegaudio --enable-bsf=null \
+            2>&1 | tee "$logs/ffmpeg-configure.log"
+          cp config.h "$logs/ffmpeg-config.h"
+          cp libavutil/avconfig.h "$logs/ffmpeg-avconfig.h"
+          grep -q '^#define CONFIG_XMAFRAMES_DECODER 1' config.h
+          grep -q '^#define CONFIG_WMAPRO_DECODER 1' config.h
+      - name: Configure and compile third-party libraries
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          mkdir -p "$RUNNER_TEMP/dependency-logs"
+          em++ --version | tee "$RUNNER_TEMP/dependency-logs/compiler-version.txt"
+          emcmake cmake -S web/thirdparty -B web/build-tp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-m64 -pthread -msimd128" -DCMAKE_CXX_FLAGS="-m64 -pthread -msimd128 -fno-char8_t -DFMT_USE_CONSTEVAL=0" 2>&1 | tee "$RUNNER_TEMP/dependency-logs/configure.log"
+          cmake --build web/build-tp --parallel 2 2>&1 | tee "$RUNNER_TEMP/dependency-logs/build.log"
+          find web/build-tp -name '*.a' -print | tee "$RUNNER_TEMP/dependency-logs/static-libraries.txt"
+      - name: Build existing open-source compatibility runtime
+        shell: bash
+        run: |
+          set -eo pipefail
+          export EMSDK_DIR="$RUNNER_TEMP/emsdk"
+          source "$EMSDK_DIR/emsdk_env.sh"
+          export JOBS=2
+          mkdir -p web/build
+          cp -a web/scripts/. web/build/
+          cd web/build
+          # Build the existing ReXGlue runtime only, not game code/assets.
+          bash rt-build.sh "$GITHUB_WORKSPACE/glue/rexglue-sdk-main" rt-list.txt rt-obj "$GITHUB_WORKSPACE/web/build-tp"
+          cp rt-obj/summary.txt "$RUNNER_TEMP/dependency-logs/runtime-summary.txt"
+          if grep -q '^FAIL ' rt-obj/summary.txt; then
+            grep -l 'error:' rt-obj/*.err | while read -r f; do echo "=== $f"; head -60 "$f"; done | tee "$RUNNER_TEMP/dependency-logs/runtime-errors.txt"
+            exit 1
+          fi
+          emar rcs librexruntime.a rt-obj/*.o
+          test -s librexruntime.a
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-platform-build-logs
+          path: ${{ runner.temp }}/dependency-logs/
+          retention-days: 3
+          if-no-files-found: warn

@@ -9,6 +9,8 @@ This branch is for testing the existing web port on Apple devices while leaving 
 - The standalone I/O check subsequently passed sampled HTTP ranges at 0, 2 GiB, 4 GiB and the end of the disc, parallel range requests, dedicated worker isolation/shared memory availability, and a small synchronous OPFS write/read. This excludes basic failures in these tested paths, not runtime-specific deadlocks or large storage allocations.
 - Safari rejected v0.1.9 with an Emscripten message that it was built without Safari support. This is separate from the Chrome hang; the cause of the hang is not yet established.
 
+- A GitHub-hosted standalone Emscripten 7.0.5 build targeted Safari 27.3; the compiler emitted a MEMORY64 compatibility warning, but the generated binary ran successfully on this iPhone in **both Safari and Chrome**. The test confirmed an 8-byte pointer size, proxied main, pthread/shared memory, and temporary WasmFS file I/O. It did not test game launch, large memory growth, or the port's asynchronous fetch backend.
+
 ## What this branch changes
 
 - `GTA4_WEB_IOS_COMPAT=1` adds `-sMIN_SAFARI_VERSION=270300` at link time. This requests Safari 27.3 as the minimum target, not a runtime UA-check bypass. The toolchain may still reject or override this target if its feature matrix does not recognize the necessary features.

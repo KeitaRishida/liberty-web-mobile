@@ -41,4 +41,6 @@ If needed, mount the original Files folder again before restarting. This uses yo
 
 The existing upstream build instructions and prerequisites still apply, including its Emscripten SDK, generated inputs and third-party build. After preparing the build directory as upstream describes, use the updated scripts from this branch and set `GTA4_WEB_IOS_COMPAT=1` when invoking the existing rebuild / link process. Check `link/link.log` for target incompatibility warnings or errors. Do not suppress a toolchain incompatibility by simply deleting browser checks.
 
+The [WebKit linker regression (50277251622)](https://github.com/KeitaRishida/liberty-web-mobile/actions/runs/50277251622) linked unrelated synthetic objects and the public SHA256 utility using the existing platform link script with Safari's requested minimum version, memory64, SIMD, pthreads, WasmFS, zlib, and offscreen canvas support. An intentional duplicate-symbol failure returned a nonzero status and verified that both previous output files were byte-for-byte unchanged. This checks the actual platform link configuration and failure handling, not the game-specific object set or its execution on iOS.
+
 No rebuilt binary, game files, or successful gameplay validation is included in this branch. Keep the existing installation until a compatible build is independently verified.

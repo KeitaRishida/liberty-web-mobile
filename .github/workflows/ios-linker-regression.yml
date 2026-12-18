@@ -1,0 +1,106 @@
+name: WebKit platform linker regression
+
+on:
+  push:
+    branches: [ios-compat]
+    paths:
+      - '.github/workflows/ios-linker-regression.yml'
+      - 'web/scripts/link.sh'
+      - 'web/scripts/rebuild.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install tested Emscripten SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 7.0.5
+          ./emsdk activate 7.0.5
+      - name: Exercise the actual linker with unrelated synthetic inputs
+        shell: bash
+        run: |
+          set -eo pipefail
+          export EMSDK_DIR="$RUNNER_TEMP/emsdk"
+          source "$EMSDK_DIR/emsdk_env.sh"
+          stage="$RUNNER_TEMP/link smoke"
+          sdk="$GITHUB_WORKSPACE/glue/rexglue-sdk-main"
+          logs="$RUNNER_TEMP/link-logs"
+          mkdir -p "$stage"/{wasm,glue-obj,crypto-obj,third-party} "$logs"
+          cp web/scripts/{link.sh,wasmfs_fetch.js} "$stage/"
+          cat > "$stage/entry.cpp" <<'CPP'
+          #include <atomic>
+          #include <cstdio>
+          #include <thread>
+          #include <rex/crypto/sha256.h>
+          extern "C" int glue_marker();
+          extern "C" int crypto_marker();
+          extern "C" int dependency_marker();
+          int main() {
+            std::atomic<bool> ok{false};
+            std::thread worker([&] {
+              ok.store(rex::crypto::sha256("abc") ==
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                std::memory_order_release);
+            });
+            worker.join();
+            bool success = ok.load(std::memory_order_acquire) &&
+                           glue_marker() + crypto_marker() + dependency_marker() == 42;
+            std::puts(success ? "SYNTHETIC LINK TEST PASSED" : "SYNTHETIC LINK TEST FAILED");
+            return success ? 0 : 1;
+          }
+          CPP
+          printf '%s\n' 'extern "C" int glue_marker() { return 10; }' > "$stage/glue.cpp"
+          printf '%s\n' 'extern "C" int crypto_marker() { return 12; }' > "$stage/crypto.cpp"
+          printf '%s\n' 'extern "C" int dependency_marker() { return 20; }' > "$stage/dependency.cpp"
+          flags=(-std=c++23 -O2 -sMEMORY64 -pthread -msimd128)
+          em++ "${flags[@]}" -I"$sdk/include" -c "$stage/entry.cpp" -o "$stage/wasm/entry.o"
+          em++ "${flags[@]}" -c "$stage/glue.cpp" -o "$stage/glue-obj/marker.o"
+          em++ "${flags[@]}" -c "$stage/crypto.cpp" -o "$stage/crypto-obj/marker.o"
+          em++ "${flags[@]}" -c "$stage/dependency.cpp" -o "$stage/dependency.o"
+          em++ "${flags[@]}" -I"$sdk/include" -I"$sdk" -c "$sdk/src/core/sha256.cpp" -o "$stage/sha256.o"
+          emar rcs "$stage/librexruntime.a" "$stage/sha256.o"
+          emar rcs "$stage/third-party/libsynthetic.a" "$stage/dependency.o"
+          actual_link_flags=(-g2 -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0
+            -sFORCE_FILESYSTEM -sENVIRONMENT=web,worker -sPTHREAD_POOL_SIZE_STRICT=0
+            -sEXPORTED_RUNTIME_METHODS=FS,ENV,callMain -sOFFSCREENCANVAS_SUPPORT=1)
+          # The same platform flags and JS-library configuration used by rebuild.sh.
+          # All program inputs here are synthetic markers or a public SHA256 utility.
+          if ! GTA4_WEB_IOS_COMPAT=1 bash "$stage/link.sh" "$stage/third-party" "${actual_link_flags[@]}"; then
+            cp "$stage/link/link.log" "$logs/link.log"
+            cat "$logs/link.log"
+            exit 1
+          fi
+          cp "$stage/link/link.log" "$logs/link.log"
+          test -s "$stage/link/gta4.js"
+          test -s "$stage/link/gta4.wasm"
+          (cd "$stage/link" && sha256sum gta4.js gta4.wasm) > "$logs/synthetic-output.sha256"
+          # An intentionally duplicated object must fail, and the successful binary
+          # must remain byte-for-byte intact.
+          cp "$stage/wasm/entry.o" "$stage/wasm/duplicate.o"
+          if GTA4_WEB_IOS_COMPAT=1 bash "$stage/link.sh" "$stage/third-party" "${actual_link_flags[@]}"; then
+            echo "Unexpected success with duplicate symbols" >&2
+            exit 1
+          fi
+          cp "$stage/link/link.log" "$logs/expected-error.log"
+          (cd "$stage/link" && sha256sum -c "$logs/synthetic-output.sha256")
+          test -z "$(find "$stage/link" -name '.stage.*' -print)"
+          echo "PASS: platform link, nonzero failure status, previous output preserved" | tee "$logs/result.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-link-logs
+          path: ${{ runner.temp }}/link-logs/
+          retention-days: 3
+          if-no-files-found: warn

@@ -28,7 +28,12 @@ for f in $(cat $B/crypto-list.txt); do
   case "$f" in *.c) emcc -O2 -sMEMORY64 -pthread -c "$f" -o $B/crypto-obj/$n.o ;; *) em++ -std=c++20 -O2 -sMEMORY64 -pthread -c "$f" -o $B/crypto-obj/$n.o ;; esac || echo "FAIL $f"
 done
 echo "== link $(date +%T)"
-bash $B/link.sh $TPB -g2 -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0 -sFORCE_FILESYSTEM \
+bash "$B/link.sh" "$TPB" -g2 -sASSERTIONS=1 -sWASMFS -sPROXY_TO_PTHREAD -sEXIT_RUNTIME=0 -sFORCE_FILESYSTEM \
   -sENVIRONMENT=web,worker -sPTHREAD_POOL_SIZE_STRICT=0 -sEXPORTED_RUNTIME_METHODS=FS,ENV,callMain -sOFFSCREENCANVAS_SUPPORT=1
+link_status=$?
+if [ "$link_status" -ne 0 ]; then
+  echo "Link failed; see $B/link/link.log. Previous linked output was not replaced by a failed compile." >&2
+  exit "$link_status"
+fi
 grep -m 20 "undefined symbol\|error:" $B/link/link.log
 echo "== done $(date +%T)"

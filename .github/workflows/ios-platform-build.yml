@@ -23,6 +23,17 @@ jobs:
           paths=()
           for lib in "${libs[@]}"; do paths+=("$base/$lib"); done
           git submodule update --init --depth 1 --jobs 4 -- thirdparty/json "${paths[@]}"
+      - name: Apply reviewed libmspack dependency patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The standalone web build bypasses the repository's top-level CMake
+          # dependency preparation. Apply the existing pinned patch before
+          # compiling either libmspack or the C++ runtime that uses its header.
+          python3 tools/setup_repo.py --prepare-only --only libmspack-xmem
+          mspack=glue/rexglue-sdk-main/thirdparty/libmspack
+          grep -q 'uncompressed_block_padding' "$mspack/cabextract/mspack/lzx.h"
+          grep -q 'uncompressed_block_padding = 1' "$mspack/cabextract/mspack/lzxd.c"
       - name: Install tested Emscripten SDK
         shell: bash
         run: |
@@ -84,7 +95,13 @@ jobs:
           bash rt-build.sh "$GITHUB_WORKSPACE/glue/rexglue-sdk-main" rt-list.txt rt-obj "$GITHUB_WORKSPACE/web/build-tp"
           cp rt-obj/summary.txt "$RUNNER_TEMP/dependency-logs/runtime-summary.txt"
           if grep -q '^FAIL ' rt-obj/summary.txt; then
-            grep -l 'error:' rt-obj/*.err | while read -r f; do echo "=== $f"; head -60 "$f"; done | tee "$RUNNER_TEMP/dependency-logs/runtime-errors.txt"
+            # Keep the actual error, even if compiler warnings precede it.
+            while read -r status src; do
+              test "$status" = FAIL || continue
+              name=$(echo "$src" | tr '/' '_' | sed 's/\.cpp$//')
+              printf '\n=== %s ===\n' "$src"
+              cat "rt-obj/$name.err"
+            done < rt-obj/summary.txt | tee "$RUNNER_TEMP/dependency-logs/runtime-errors.txt"
             exit 1
           fi
           emar rcs librexruntime.a rt-obj/*.o

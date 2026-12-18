@@ -32,12 +32,15 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
+          logs="$RUNNER_TEMP/link-logs"
+          mkdir -p "$logs"
+          exec > >(tee -a "$logs/compile-and-link.log") 2>&1
           export EMSDK_DIR="$RUNNER_TEMP/emsdk"
           source "$EMSDK_DIR/emsdk_env.sh"
+          set -x
           stage="$RUNNER_TEMP/link smoke"
           sdk="$GITHUB_WORKSPACE/glue/rexglue-sdk-main"
-          logs="$RUNNER_TEMP/link-logs"
-          mkdir -p "$stage"/{wasm,glue-obj,crypto-obj,third-party} "$logs"
+          mkdir -p "$stage"/{wasm,glue-obj,crypto-obj,third-party}
           cp web/scripts/{link.sh,wasmfs_fetch.js} "$stage/"
           cat > "$stage/entry.cpp" <<'CPP'
           #include <atomic>

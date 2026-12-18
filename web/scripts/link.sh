@@ -15,10 +15,21 @@ if [ "$#" -lt 1 ]; then
 fi
 B=$(cd "$1" && pwd) || exit 1
 shift
-source "${EMSDK_DIR:-$GTA4_ROOT/../emsdk}/emsdk_env.sh" >/dev/null 2>&1 || {
-  echo "Could not activate Emscripten SDK" >&2
-  exit 1
-}
+# EMSDK unsets EMSDK_DIR during activation. Respect an explicit SDK path,
+# otherwise keep an already activated compiler instead of re-sourcing a
+# repository-relative path that may not exist in a standalone build directory.
+if [ -n "${EMSDK_DIR:-}" ]; then
+  source "$EMSDK_DIR/emsdk_env.sh" >/dev/null 2>&1 || {
+    echo "Could not activate the specified Emscripten SDK" >&2
+    exit 1
+  }
+elif ! command -v em++ >/dev/null 2>&1; then
+  source "${EMSDK:-$GTA4_ROOT/../emsdk}/emsdk_env.sh" >/dev/null 2>&1 || {
+    echo "Could not activate Emscripten SDK" >&2
+    exit 1
+  }
+fi
+command -v em++ >/dev/null 2>&1 || { echo "em++ was not found" >&2; exit 1; }
 # Preserve paths that contain spaces and fail before invoking the linker if
 # the prerequisite object sets are missing.
 IMGUI=()
